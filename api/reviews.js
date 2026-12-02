@@ -1,125 +1,149 @@
 // api/reviews.js
+//
+// Proxy papunta sa Judge.me reviews API, may optional na rating filter.
 
-// Kunin ang mga credentials mula sa Vercel Environment Variables
 const JUDGEME_API_BASE = 'https://judge.me/api/v1';
 const API_TOKEN = process.env.JUDGEME_PRIVATE_API_TOKEN;
 const SHOP_DOMAIN = process.env.JUDGEME_SHOP_DOMAIN;
 
+const DEFAULT_PER_PAGE = 10;
+const MAX_PER_PAGE = 100;
+const MAX_EXTERNAL_ID_LENGTH = 64;
+
+// Token sa header lang — hindi na sa query string, para hindi ma-log sa URLs.
+const JUDGEME_HEADERS = {
+  'Accept': 'application/json',
+  'X-Api-Token': API_TOKEN,
+};
+
+// Kung inulit ang query param (?page=1&page=2), array ang lalabas — kunin ang una.
+function firstValue(value) {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+// Gawing positive integer; kung hindi valid, ibalik ang fallback.
+function toPositiveInt(value, fallback) {
+  const n = Number.parseInt(firstValue(value), 10);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+// Rating ay dapat 1–5 lang; kung hindi valid, ibalik ang null.
+function toRating(value) {
+  const n = Number.parseInt(firstValue(value), 10);
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+}
+
+async function resolveInternalProductId(externalId) {
+  if (!externalId) return null;
+
+  try {
+    const lookupUrl = new URL(`${JUDGEME_API_BASE}/products/-1`);
+    lookupUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
+    lookupUrl.searchParams.set('external_id', externalId);
+
+    const res = await fetch(lookupUrl.toString(), {
+      method: 'GET',
+      headers: JUDGEME_HEADERS,
+    });
+
+    if (!res.ok) {
+      console.warn('Judge.me product lookup failed with status:', res.status);
+      return null;
+    }
+
+    const data = await res.json();
+    // Ang /products/-1 response ay may product object na may internal "id"
+    return data?.product?.id ?? data?.id ?? null;
+  } catch (err) {
+    // Hindi critical — mag-fallback sa store reviews
+    console.warn('Judge.me product lookup error:', err);
+    return null;
+  }
+}
+
+async function fetchTotalCount(internalProductId, rating) {
+  try {
+    const countUrl = new URL(`${JUDGEME_API_BASE}/reviews/count`);
+    countUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
+    if (rating) countUrl.searchParams.set('rating', rating);
+    if (internalProductId) countUrl.searchParams.set('product_id', internalProductId);
+
+    const countRes = await fetch(countUrl.toString(), {
+      method: 'GET',
+      headers: JUDGEME_HEADERS,
+    });
+
+    if (!countRes.ok) return null;
+
+    const countData = await countRes.json();
+    return typeof countData.count === 'number' ? countData.count : null;
+  } catch (countErr) {
+    console.warn('Judge.me count fetch failed:', countErr);
+    return null;
+  }
+}
+
 export default async function handler(req, res) {
-  // 1. Siguraduhing GET lang ang tinatanggap
+  // 1. GET lang ang tinatanggap
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // 2. Kunin ang mga query parameters mula sa client
-  const {
-    rating,
-    per_page,
-    page,
-    product_external_id,
-    include_total,
-  } = req.query;
+  // 2. Validation ng query params
+  const perPage = Math.min(toPositiveInt(req.query.per_page, DEFAULT_PER_PAGE), MAX_PER_PAGE);
+  const page = toPositiveInt(req.query.page, 1);
+  const includeTotal = firstValue(req.query.include_total) === 'true';
 
-  // 3. Kung may product_external_id, i-resolve muna sa internal Judge.me ID
-  let internalProductId = null;
+  const rawRating = firstValue(req.query.rating);
+  const rating = toRating(rawRating);
+  if (rawRating !== undefined && rawRating !== '' && rating === null) {
+    return res.status(400).json({ error: 'rating must be an integer from 1 to 5' });
+  }
 
-  if (product_external_id) {
-    try {
-      const lookupUrl = new URL(`${JUDGEME_API_BASE}/products/-1`);
-      lookupUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
-      lookupUrl.searchParams.set('api_token', API_TOKEN);
-      lookupUrl.searchParams.set('external_id', product_external_id);
-
-      const lookupRes = await fetch(lookupUrl.toString(), {
-        method: 'GET',
-        headers: {
-          'Accept': 'application/json',
-          'X-Api-Token': API_TOKEN,
-        },
-      });
-
-      if (lookupRes.ok) {
-        const lookupData = await lookupRes.json();
-        // Ang /products/-1 response ay naglalaman ng product object na may internal "id"
-        if (lookupData && lookupData.product && lookupData.product.id) {
-          internalProductId = lookupData.product.id;
-        } else if (lookupData && lookupData.id) {
-          internalProductId = lookupData.id;
-        }
-      } else {
-        console.warn('Judge.me product lookup failed with status:', lookupRes.status);
-      }
-    } catch (lookupErr) {
-      console.warn('Judge.me product lookup error:', lookupErr);
-      // Hindi critical — ituloy pa rin at mag-fallback sa store reviews
+  let productExternalId = firstValue(req.query.product_external_id);
+  if (productExternalId !== undefined) {
+    productExternalId = String(productExternalId).trim();
+    if (productExternalId.length > MAX_EXTERNAL_ID_LENGTH) {
+      return res.status(400).json({ error: 'Invalid product_external_id' });
     }
   }
 
-  // 4. I-set up ang URL para sa Judge.me API /reviews
+  // 3. I-resolve ang external ID sa internal Judge.me ID
+  const internalProductId = await resolveInternalProductId(productExternalId);
+
+  // 4. I-set up ang URL para sa /reviews
   const url = new URL(`${JUDGEME_API_BASE}/reviews`);
-
-  // Required parameters
   url.searchParams.set('shop_domain', SHOP_DOMAIN);
-  url.searchParams.set('api_token', API_TOKEN);
-
-  // Optional parameters
+  url.searchParams.set('per_page', String(perPage));
+  url.searchParams.set('page', String(page));
   if (rating) url.searchParams.set('rating', rating);
-  if (per_page) url.searchParams.set('per_page', per_page);
-  if (page) url.searchParams.set('page', page);
-  // Gamitin ang internal ID (hindi external) para sa /reviews
   if (internalProductId) url.searchParams.set('product_id', internalProductId);
 
   try {
-    // 5. Tawagin ang Judge.me API /reviews
-    const response = await fetch(url.toString(), {
-      method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-        'X-Api-Token': API_TOKEN,
-      },
-    });
+    // 5. Sabay na tinatawag ang reviews at count para hindi magdagdag ng latency
+    const [response, totalCount] = await Promise.all([
+      fetch(url.toString(), { method: 'GET', headers: JUDGEME_HEADERS }),
+      includeTotal ? fetchTotalCount(internalProductId, rating) : Promise.resolve(null),
+    ]);
 
     if (!response.ok) {
       const errorText = await response.text();
+      // Sa server logs lang ang buong detalye; hindi ibinabalik sa client.
       console.error('Judge.me API error:', response.status, errorText);
       return res.status(response.status).json({
         error: 'Failed to fetch reviews from Judge.me',
-        details: errorText,
       });
     }
 
     const data = await response.json();
 
-    // 6. Optional: kunin ang total count para sa accurate pagination
-    if (include_total === 'true') {
-      try {
-        const countUrl = new URL(`${JUDGEME_API_BASE}/reviews/count`);
-        countUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
-        countUrl.searchParams.set('api_token', API_TOKEN);
-
-        if (rating) countUrl.searchParams.set('rating', rating);
-        if (internalProductId) countUrl.searchParams.set('product_id', internalProductId);
-
-        const countRes = await fetch(countUrl.toString(), {
-          method: 'GET',
-          headers: { 'Accept': 'application/json', 'X-Api-Token': API_TOKEN },
-        });
-
-        if (countRes.ok) {
-          const countData = await countRes.json();
-          if (typeof countData.count === 'number') {
-            data.total_count = countData.count;
-          }
-        }
-      } catch (countErr) {
-        console.warn('Judge.me count fetch failed:', countErr);
-      }
+    if (totalCount !== null) {
+      data.total_count = totalCount;
     }
 
-    // 7. Ibalik ang data sa client
+    // 6. Ibalik ang data sa client
     res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate');
     return res.status(200).json(data);
-
   } catch (error) {
     console.error('Proxy error:', error);
     return res.status(500).json({ error: 'Internal server error' });
