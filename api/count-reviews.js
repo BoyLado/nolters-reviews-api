@@ -104,6 +104,33 @@ async function fetchTotalCount(internalProductId, rating) {
   }
 }
 
+// Binibilang ang bawat star rating, saka kinukuha ang weighted average.
+async function fetchRatingStats(internalProductId) {
+  const stars = [1, 2, 3, 4, 5];
+  const [total, ...counts] = await Promise.all([
+    fetchTotalCount(internalProductId, null),
+    ...stars.map((star) => fetchTotalCount(internalProductId, star)),
+  ]);
+
+  if (total === null || counts.includes(null)) return null;
+
+  const rated = counts.reduce((sum, c) => sum + c, 0);
+
+  // Kapag mas malaki ang suma kaysa total, hindi sinunod ang rating filter.
+  if (rated > total) {
+    console.error('Rating counts do not match total:', counts, total);
+    return null;
+  }
+
+  const points = counts.reduce((sum, c, i) => sum + c * stars[i], 0);
+
+  return {
+    average: rated > 0 ? Math.round((points / rated) * 100) / 100 : 0,
+    breakdown: Object.fromEntries(stars.map((star, i) => [star, counts[i]])),
+    total,
+  };
+}
+
 export default async function handler(req, res) {
   const origin = req.headers.origin;
   if (isAllowedOrigin(origin)) {
@@ -138,9 +165,29 @@ export default async function handler(req, res) {
 
   const internalProductId = await resolveInternalProductId(productExternalId);
 
+  const includeAverage = firstValue(req.query.include_average) === 'true';
+
   // Kapag hindi nahanap ang product, 0 ang bilang (hindi ang bilang ng buong store).
   if (productExternalId && !internalProductId) {
-    return res.status(200).json({ count: 0 });
+    return res.status(200).json(
+      includeAverage
+        ? { count: 0, average: 0, breakdown: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } }
+        : { count: 0 }
+    );
+  }
+
+  if (includeAverage) {
+    const stats = await fetchRatingStats(internalProductId);
+    if (!stats) {
+      return res.status(502).json({ error: 'Failed to compute average rating' });
+    }
+
+    res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate');
+    return res.status(200).json({
+      count: rating ? stats.breakdown[rating] : stats.total,
+      average: stats.average,
+      breakdown: stats.breakdown,
+    });
   }
 
   const count = await fetchTotalCount(internalProductId, rating);
