@@ -10,6 +10,14 @@ const DEFAULT_PER_PAGE = 10;
 const MAX_PER_PAGE = 100;
 const MAX_EXTERNAL_ID_LENGTH = 64;
 
+// Mga website na puwedeng tumawag sa API (walang "/" sa dulo).
+const ALLOWED_ORIGINS = [
+  'https://www.nolters.com',
+  'https://nolters.com',
+  'http://127.0.0.1:9292', // shopify theme dev
+  'http://localhost:9292',
+];
+
 const JUDGEME_HEADERS = {
   'Accept': 'application/json',
   'X-Api-Token': API_TOKEN,
@@ -97,6 +105,13 @@ function sanitizeReview(r) {
 }
 
 export default async function handler(req, res) {
+  const origin = req.headers.origin;
+  if (ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
+  // Para hiwalay ang cache kada origin
+  res.setHeader('Vary', 'Origin');
+
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
