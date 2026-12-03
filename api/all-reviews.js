@@ -1,6 +1,12 @@
 // api/all-reviews.js
 //
 // Lahat ng star rating (1 to 5) ay ibinabalik. Tinatanggal ang private data.
+//
+// Query params:
+//   per_page, page            - pagination (max 100 per page)
+//   product_external_id       - Shopify product ID (optional)
+//   rating                    - 1 to 5 (optional) -> ipinapasa sa Judge.me
+//   include_total=true        - isama ang total_count
 
 const JUDGEME_API_BASE = 'https://judge.me/api/v1';
 const API_TOKEN = process.env.JUDGEME_PRIVATE_API_TOKEN;
@@ -104,6 +110,35 @@ function sanitizeReview(r) {
   };
 }
 
+function buildReviewsUrl({ page, perPage, internalProductId, rating }) {
+  const url = new URL(`${JUDGEME_API_BASE}/reviews`);
+  url.searchParams.set('shop_domain', SHOP_DOMAIN);
+  url.searchParams.set('per_page', String(perPage));
+  url.searchParams.set('page', String(page));
+  if (internalProductId) url.searchParams.set('product_id', internalProductId);
+  if (rating) url.searchParams.set('rating', String(rating));
+  return url.toString();
+}
+
+// Kumukuha ng isang Judge.me page. Ibinabalik ang raw na array ng reviews.
+async function fetchJudgeMeReviews(params) {
+  const response = await fetch(buildReviewsUrl(params), {
+    method: 'GET',
+    headers: JUDGEME_HEADERS,
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    console.error('Judge.me API error:', response.status, errorText);
+    const err = new Error('Judge.me request failed');
+    err.status = response.status;
+    throw err;
+  }
+
+  const data = await response.json();
+  return Array.isArray(data.reviews) ? data.reviews : [];
+}
+
 export default async function handler(req, res) {
   const origin = req.headers.origin;
   if (ALLOWED_ORIGINS.includes(origin)) {
@@ -121,6 +156,12 @@ export default async function handler(req, res) {
   const page = toPositiveInt(req.query.page, 1);
   const includeTotal = firstValue(req.query.include_total) === 'true';
 
+  // rating: 1 to 5 lang. Kapag hindi valid, huwag i-filter.
+  const ratingParam = Number.parseInt(firstValue(req.query.rating), 10);
+  const rating = Number.isInteger(ratingParam) && ratingParam >= 1 && ratingParam <= 5
+    ? ratingParam
+    : null;
+
   let productExternalId = firstValue(req.query.product_external_id);
   if (productExternalId !== undefined) {
     productExternalId = String(productExternalId).trim();
@@ -136,30 +177,18 @@ export default async function handler(req, res) {
     return res.status(200).json({ current_page: page, per_page: perPage, reviews: [] });
   }
 
-  const url = new URL(`${JUDGEME_API_BASE}/reviews`);
-  url.searchParams.set('shop_domain', SHOP_DOMAIN);
-  url.searchParams.set('per_page', String(perPage));
-  url.searchParams.set('page', String(page));
-  if (internalProductId) url.searchParams.set('product_id', internalProductId);
-
   try {
     // Sabay na tinatawag ang reviews at count para hindi magdagdag ng latency.
-    const [response, totalCount] = await Promise.all([
-      fetch(url.toString(), { method: 'GET', headers: JUDGEME_HEADERS }),
+    const [raw, totalCount] = await Promise.all([
+      fetchJudgeMeReviews({ page, perPage, internalProductId, rating }),
       includeTotal ? fetchTotalCount(internalProductId) : Promise.resolve(null),
     ]);
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Judge.me API error:', response.status, errorText);
-      return res.status(response.status).json({
-        error: 'Failed to fetch reviews from Judge.me',
-      });
-    }
-
-    const data = await response.json();
-
-    data.reviews = Array.isArray(data.reviews) ? data.reviews.map(sanitizeReview) : [];
+    const data = {
+      current_page: page,
+      per_page: perPage,
+      reviews: raw.map(sanitizeReview),
+    };
 
     if (totalCount !== null) {
       data.total_count = totalCount;
@@ -168,6 +197,9 @@ export default async function handler(req, res) {
     res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate');
     return res.status(200).json(data);
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: 'Failed to fetch reviews from Judge.me' });
+    }
     console.error('Proxy error:', error);
     return res.status(500).json({ error: 'Internal server error' });
   }
