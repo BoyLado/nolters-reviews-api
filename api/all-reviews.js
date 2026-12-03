@@ -1,6 +1,6 @@
 // api/all-reviews.js
 //
-// Walang filter — ibinabalik lahat ng reviews (1 to 5 stars).
+// Lahat ng star rating (1 to 5) ay ibinabalik. Tinatanggal ang private data.
 
 const JUDGEME_API_BASE = 'https://judge.me/api/v1';
 const API_TOKEN = process.env.JUDGEME_PRIVATE_API_TOKEN;
@@ -73,6 +73,29 @@ async function fetchTotalCount(internalProductId) {
   }
 }
 
+// Pangalan lang ng reviewer ang inilalabas — walang email, phone, o IP.
+// Ang hidden/unpublished/spam ay walang laman, pero nananatili sa listahan
+// para hindi magulo ang pagination.
+function sanitizeReview(r) {
+  if (r.published === false || r.hidden === true || r.curated === 'spam') {
+    return {
+      id: r.id,
+      rating: r.rating,
+      product_external_id: r.product_external_id,
+      published: false,
+      hidden: true,
+    };
+  }
+
+  const { ip_address, reviewer, pictures, ...rest } = r;
+
+  return {
+    ...rest,
+    reviewer: { name: reviewer?.name },
+    pictures: (pictures || []).filter((p) => !p.hidden),
+  };
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -93,6 +116,11 @@ export default async function handler(req, res) {
 
   const internalProductId = await resolveInternalProductId(productExternalId);
 
+  // Kapag hindi nahanap ang product, huwag ibalik ang reviews ng buong store.
+  if (productExternalId && !internalProductId) {
+    return res.status(200).json({ current_page: page, per_page: perPage, reviews: [] });
+  }
+
   const url = new URL(`${JUDGEME_API_BASE}/reviews`);
   url.searchParams.set('shop_domain', SHOP_DOMAIN);
   url.searchParams.set('per_page', String(perPage));
@@ -111,17 +139,12 @@ export default async function handler(req, res) {
       console.error('Judge.me API error:', response.status, errorText);
       return res.status(response.status).json({
         error: 'Failed to fetch reviews from Judge.me',
-        details: errorText,
       });
     }
 
     const data = await response.json();
 
-    // ✅ Walang filter — ibalik lahat
-    // (siguraduhin lang na array)
-    if (!Array.isArray(data.reviews)) {
-      data.reviews = [];
-    }
+    data.reviews = Array.isArray(data.reviews) ? data.reviews.map(sanitizeReview) : [];
 
     if (totalCount !== null) {
       data.total_count = totalCount;
