@@ -1,180 +1,200 @@
-// count-reviews.js
-// Binibilang ang lahat ng reviews mula sa Judge.me API (buong store o per product_external_id).
+// api/all-reviews.js
+//
+// Lahat ng star rating (1 to 5) ay ibinabalik. Tinatanggal ang private data.
 
 const JUDGEME_API_BASE = 'https://judge.me/api/v1';
 const API_TOKEN = process.env.JUDGEME_PRIVATE_API_TOKEN;
 const SHOP_DOMAIN = process.env.JUDGEME_SHOP_DOMAIN;
 
-const PAGE_SIZE = 100;
-const MAX_PAGES = 500; // Safety guard para hindi mag-infinite loop
-const CONCURRENCY = 3; // Limitadong sabay-sabay na page requests
+const DEFAULT_PER_PAGE = 10;
+const MAX_PER_PAGE = 100;
+const MAX_EXTERNAL_ID_LENGTH = 64;
+
+// Mga website na puwedeng tumawag sa API (walang "/" sa dulo).
+const ALLOWED_ORIGINS = [
+  'https://www.nolters.com',
+  'https://nolters.com',
+  'http://127.0.0.1:9292', // shopify theme dev
+  'http://localhost:9292',
+];
 
 const JUDGEME_HEADERS = {
-  Accept: 'application/json',
+  'Accept': 'application/json',
   'X-Api-Token': API_TOKEN,
 };
 
-function createEmptyRatingBreakdown() {
-  return {
-    total: 0,
-    visible: 0,
-    hiddenOrUnpublished: 0,
-    byStar: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
-    visibleByStar: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
-  };
+// Kung inulit ang query param (?page=1&page=2), array ang lalabas — kunin ang una.
+function firstValue(value) {
+  return Array.isArray(value) ? value[0] : value;
 }
 
-function isVisibleReview(r) {
-  return Boolean(r) && r.published !== false && r.hidden !== true && r.curated !== 'spam';
+// Gawing positive integer; kung hindi valid, ibalik ang fallback.
+function toPositiveInt(value, fallback) {
+  const n = Number.parseInt(firstValue(value), 10);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+
+  // Payagan ang Shopify preview / myshopify domains kung kailangan sa testing
+  try {
+    const { hostname, protocol } = new URL(origin);
+    if (
+      protocol === 'https:' &&
+      (hostname.endsWith('.myshopify.com') || hostname.endsWith('.shopifypreview.com'))
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
 }
 
 async function resolveInternalProductId(externalId) {
   if (!externalId) return null;
 
-  const lookupUrl = new URL(`${JUDGEME_API_BASE}/products/-1`);
-  lookupUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
-  lookupUrl.searchParams.set('external_id', String(externalId).trim());
+  try {
+    const lookupUrl = new URL(`${JUDGEME_API_BASE}/products/-1`);
+    lookupUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
+    lookupUrl.searchParams.set('external_id', externalId);
 
-  const res = await fetch(lookupUrl.toString(), {
-    method: 'GET',
-    headers: JUDGEME_HEADERS,
-  });
+    const res = await fetch(lookupUrl.toString(), {
+      method: 'GET',
+      headers: JUDGEME_HEADERS,
+    });
 
-  if (!res.ok) {
-    throw new Error(`Judge.me product lookup failed (${res.status})`);
-  }
-
-  const data = await res.json();
-  return data?.product?.id ?? data?.id ?? null;
-}
-
-async function fetchReviewsPage(page, internalProductId) {
-  const url = new URL(`${JUDGEME_API_BASE}/reviews`);
-  url.searchParams.set('shop_domain', SHOP_DOMAIN);
-  url.searchParams.set('per_page', String(PAGE_SIZE));
-  url.searchParams.set('page', String(page));
-  if (internalProductId) {
-    url.searchParams.set('product_id', String(internalProductId));
-  }
-
-  const res = await fetch(url.toString(), {
-    method: 'GET',
-    headers: JUDGEME_HEADERS,
-  });
-
-  if (!res.ok) {
-    const bodyText = await res.text();
-    throw new Error(`Judge.me reviews fetch failed on page ${page} (${res.status}): ${bodyText}`);
-  }
-
-  const data = await res.json();
-  return Array.isArray(data?.reviews) ? data.reviews : [];
-}
-
-function tallyReviews(reviews, stats, seenIds) {
-  for (const r of reviews) {
-    if (!r) continue;
-
-    // Iwasan ang duplicate kung sakaling mag-overlap ang pagination
-    if (r.id != null) {
-      if (seenIds.has(r.id)) continue;
-      seenIds.add(r.id);
+    if (!res.ok) {
+      console.warn('Judge.me product lookup failed:', res.status);
+      return null;
     }
 
-    stats.total += 1;
-
-    const star = Number.parseInt(r.rating, 10);
-    const validStar = star >= 1 && star <= 5 ? star : null;
-    if (validStar) {
-      stats.byStar[validStar] += 1;
-    }
-
-    if (isVisibleReview(r)) {
-      stats.visible += 1;
-      if (validStar) {
-        stats.visibleByStar[validStar] += 1;
-      }
-    } else {
-      stats.hiddenOrUnpublished += 1;
-    }
+    const data = await res.json();
+    return data?.product?.id ?? data?.id ?? null;
+  } catch (err) {
+    console.warn('Judge.me product lookup error:', err);
+    return null;
   }
 }
 
-export async function countAllReviews({ productExternalId } = {}) {
-  if (!API_TOKEN || !SHOP_DOMAIN) {
-    throw new Error('Missing JUDGEME_PRIVATE_API_TOKEN or JUDGEME_SHOP_DOMAIN environment variables');
+async function fetchTotalCount(internalProductId) {
+  try {
+    const countUrl = new URL(`${JUDGEME_API_BASE}/reviews/count`);
+    countUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
+    if (internalProductId) countUrl.searchParams.set('product_id', internalProductId);
+
+    const countRes = await fetch(countUrl.toString(), {
+      method: 'GET',
+      headers: JUDGEME_HEADERS,
+    });
+
+    if (!countRes.ok) return null;
+
+    const countData = await countRes.json();
+    return typeof countData.count === 'number' ? countData.count : null;
+  } catch (countErr) {
+    console.warn('Judge.me count fetch failed:', countErr);
+    return null;
+  }
+}
+
+// Pangalan lang ng reviewer ang inilalabas — walang email, phone, o IP.
+// Ang hidden/unpublished/spam ay walang laman, pero nananatili sa listahan
+// para hindi magulo ang pagination.
+function sanitizeReview(r) {
+  if (r.published === false || r.hidden === true || r.curated === 'spam') {
+    return {
+      id: r.id,
+      rating: r.rating,
+      product_external_id: r.product_external_id,
+      published: false,
+      hidden: true,
+    };
   }
 
-  let internalProductId = null;
-  if (productExternalId) {
-    internalProductId = await resolveInternalProductId(productExternalId);
-    if (!internalProductId) {
-      return {
-        scope: 'product',
-        productExternalId: String(productExternalId),
-        foundProduct: false,
-        pagesFetched: 0,
-        ...createEmptyRatingBreakdown(),
-      };
-    }
-  }
-
-  const stats = createEmptyRatingBreakdown();
-  const seenIds = new Set();
-
-  // Kunin muna ang page 1 para malaman kung may laman at kung kailangan pa ng kasunod
-  const firstPageReviews = await fetchReviewsPage(1, internalProductId);
-  tallyReviews(firstPageReviews, stats, seenIds);
-
-  let pagesFetched = 1;
-  let reachedEnd = firstPageReviews.length < PAGE_SIZE;
-  let nextPage = 2;
-
-  while (!reachedEnd && nextPage <= MAX_PAGES) {
-    const batchPages = [];
-    while (batchPages.length < CONCURRENCY && nextPage <= MAX_PAGES) {
-      batchPages.push(nextPage);
-      nextPage += 1;
-    }
-
-    const results = await Promise.all(
-      batchPages.map((p) => fetchReviewsPage(p, internalProductId))
-    );
-
-    for (const pageReviews of results) {
-      pagesFetched += 1;
-      tallyReviews(pageReviews, stats, seenIds);
-      if (pageReviews.length < PAGE_SIZE) {
-        reachedEnd = true;
-      }
-    }
-  }
+  const { ip_address, reviewer, pictures, ...rest } = r;
 
   return {
-    scope: internalProductId ? 'product' : 'store',
-    productExternalId: productExternalId ? String(productExternalId) : null,
-    internalProductId,
-    pagesFetched,
-    hitPageCap: !reachedEnd && nextPage > MAX_PAGES,
-    ...stats,
+    ...rest,
+    reviewer: { name: reviewer?.name },
+    pictures: (pictures || []).filter((p) => !p.hidden),
   };
 }
 
-// Kapag pinatakbo nang direkta via CLI: `node count-reviews.js [product_external_id]`
-const isDirectRun =
-  typeof process !== 'undefined' &&
-  Array.isArray(process.argv) &&
-  process.argv[1] &&
-  process.argv[1].endsWith('count-reviews.js');
+export default async function handler(req, res) {
+  const origin = req.headers.origin;
+  if (isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+  // Para hiwalay ang cache kada origin
+  res.setHeader('Vary', 'Origin');
 
-if (isDirectRun) {
-  const cliProductId = process.argv[2] || '';
-  countAllReviews({ productExternalId: cliProductId })
-    .then((summary) => {
-      console.log(JSON.stringify(summary, null, 2));
-    })
-    .catch((err) => {
-      console.error(err);
-      process.exitCode = 1;
-    });
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  if (req.method !== 'GET') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // --- Validation ng query params ---
+  const perPage = Math.min(toPositiveInt(req.query.per_page, DEFAULT_PER_PAGE), MAX_PER_PAGE);
+  const page = toPositiveInt(req.query.page, 1);
+  const includeTotal = firstValue(req.query.include_total) === 'true';
+
+  let productExternalId = firstValue(req.query.product_external_id);
+  if (productExternalId !== undefined) {
+    productExternalId = String(productExternalId).trim();
+    if (productExternalId.length > MAX_EXTERNAL_ID_LENGTH) {
+      return res.status(400).json({ error: 'Invalid product_external_id' });
+    }
+  }
+
+  const internalProductId = await resolveInternalProductId(productExternalId);
+
+  // Kapag hindi nahanap ang product, huwag ibalik ang reviews ng buong store.
+  if (productExternalId && !internalProductId) {
+    return res.status(200).json({ current_page: page, per_page: perPage, reviews: [] });
+  }
+
+  const url = new URL(`${JUDGEME_API_BASE}/reviews`);
+  url.searchParams.set('shop_domain', SHOP_DOMAIN);
+  url.searchParams.set('per_page', String(perPage));
+  url.searchParams.set('page', String(page));
+  if (internalProductId) url.searchParams.set('product_id', internalProductId);
+
+  try {
+    // Sabay na tinatawag ang reviews at count para hindi magdagdag ng latency.
+    const [response, totalCount] = await Promise.all([
+      fetch(url.toString(), { method: 'GET', headers: JUDGEME_HEADERS }),
+      includeTotal ? fetchTotalCount(internalProductId) : Promise.resolve(null),
+    ]);
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error('Judge.me API error:', response.status, errorText);
+      return res.status(response.status).json({
+        error: 'Failed to fetch reviews from Judge.me',
+      });
+    }
+
+    const data = await response.json();
+
+    data.reviews = Array.isArray(data.reviews) ? data.reviews.map(sanitizeReview) : [];
+
+    if (totalCount !== null) {
+      data.total_count = totalCount;
+    }
+
+    res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate');
+    return res.status(200).json(data);
+  } catch (error) {
+    console.error('Proxy error:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
 }
