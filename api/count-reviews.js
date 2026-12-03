@@ -26,6 +26,12 @@ function firstValue(value) {
   return Array.isArray(value) ? value[0] : value;
 }
 
+// Rating ay dapat 1–5 lang; kung hindi valid, ibalik ang null.
+function toRating(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+}
+
 function isAllowedOrigin(origin) {
   if (!origin) return false;
   if (ALLOWED_ORIGINS.includes(origin)) return true;
@@ -72,11 +78,13 @@ async function resolveInternalProductId(externalId) {
   }
 }
 
-async function fetchTotalCount(internalProductId) {
+async function fetchTotalCount(internalProductId, rating) {
   try {
     const countUrl = new URL(`${JUDGEME_API_BASE}/reviews/count`);
     countUrl.searchParams.set('shop_domain', SHOP_DOMAIN);
     if (internalProductId) countUrl.searchParams.set('product_id', internalProductId);
+
+    if (rating) countUrl.searchParams.set('rating', String(rating));
 
     const countRes = await fetch(countUrl.toString(), {
       method: 'GET',
@@ -114,6 +122,12 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const rawRating = firstValue(req.query.rating);
+  const rating = toRating(rawRating);
+  if (rawRating !== undefined && rawRating !== '' && rating === null) {
+    return res.status(400).json({ error: 'rating must be an integer from 1 to 5' });
+  }
+
   let productExternalId = firstValue(req.query.product_external_id);
   if (productExternalId !== undefined) {
     productExternalId = String(productExternalId).trim();
@@ -129,7 +143,7 @@ export default async function handler(req, res) {
     return res.status(200).json({ count: 0 });
   }
 
-  const count = await fetchTotalCount(internalProductId);
+  const count = await fetchTotalCount(internalProductId, rating);
 
   if (count === null) {
     return res.status(502).json({ error: 'Failed to fetch review count from Judge.me' });
